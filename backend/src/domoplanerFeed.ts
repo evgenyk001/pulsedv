@@ -29,7 +29,70 @@ type Building = {fields: Fields; flats: {fields: Fields; plans: string[]}[]};
 
 const normalizedName = (name: string) => name.trim().toLowerCase().replace(/ё/g, 'е');
 
+const bronzaFlat = z.object({
+  id: z.number().int().positive(), type: z.number().int(), status: z.number().int(),
+  price: z.number().finite(), number: z.string(), area: z.number().finite(),
+  rooms_sign: z.string().optional(),
+  decoration_name: z.string().optional(),
+  images: z.array(z.object({type: z.string(), src: z.string()})),
+});
+const bronzaHouse = z.object({
+  id: z.number().int().positive(), title: required, address: z.string(),
+  sections: z.array(z.object({floors: z.array(z.object({
+    number: z.number().int(), flats: z.array(bronzaFlat),
+  }))})),
+});
+const bronzaFinish = new Map([
+  ['черновая', 'rough'], ['whitebox', 'white_box'], ['white box', 'white_box'],
+  ['чистовая отделка', 'finished'], ['полный ремонт', 'finished'],
+]);
+
+function parseBronzaFeed(json: string, config: DomoplanerConfig, city: string, generation: string) {
+  const {projects: [project]} = z.object({
+    v: z.literal(2),
+    projects: z.tuple([z.object({
+      id: z.literal(621), title: required,
+      stages: z.array(z.object({houses: z.array(bronzaHouse)})), houses_without_stage: z.array(bronzaHouse),
+    })]),
+  }).parse(JSON.parse(json));
+  const houses = [...project.houses_without_stage, ...project.stages.flatMap(stage => stage.houses)];
+  if (normalizedName(project.title) !== normalizedName(config.projectName) || normalizedName(city) !== 'владивосток' ||
+      !houses.some(house => /^г\.\s*Владивосток,\s*Бархатная\s/iu.test(house.address))) {
+    throw new Error('Domoplaner: неверный ЖК или город');
+  }
+  const apartments: DomoplanerApartment[] = [];
+  const ids = new Set<number>();
+  for (const house of houses) {
+    const floors = house.sections.flatMap(section => section.floors);
+    const floorsTotal = Math.max(...floors.map(floor => floor.number));
+    for (const floor of floors) {
+      for (const lot of floor.flats) {
+        if (lot.type !== 0 || lot.status !== 0) continue;
+        const externalId = String(lot.id);
+        const prefix = 'https://storage.yandexcloud.net/domoplaner/devmedia/248/p621/h' + house.id + '/flats/';
+        const image = lot.images.find(item => item.type === 'plan' && item.src.startsWith(prefix) && imageUrl.test(item.src))?.src ?? '';
+        const roomLabel = lot.rooms_sign === 'ст' ? 'Студия' : lot.rooms_sign?.match(/^(\d+)к$/u)?.[1];
+        if (ids.has(lot.id) || floor.number < 1 || lot.price <= 0 || lot.area <= 0 || !roomLabel || !image) {
+          throw new Error('Domoplaner: некорректный лот Бронзы');
+        }
+        ids.add(lot.id);
+        apartments.push({
+          id: 'feed-' + sha('domoplaner:621:' + externalId).slice(0, 32),
+          externalId, roomLabel, area: lot.area, price: lot.price / 1_000_000, image,
+          apartment: {building: house.title, entrance: null, number: required.parse(lot.number),
+            floor: floor.number, floorsTotal, finishType: bronzaFinish.get(normalizedName(lot.decoration_name ?? '')) ?? null},
+        });
+      }
+    }
+  }
+  if (!apartments.length) throw new Error('Domoplaner: пустая выгрузка Бронзы');
+  return {generation, apartments, project: {} as Fields, projectBuildings: [], images: []};
+}
+
 export function parseDomoplanerFeed(xml: string, config: DomoplanerConfig, city: string, generation: string) {
+  if (config.domoplaner.complexId === '621' && xml.trimStart().startsWith('{')) {
+    return parseBronzaFeed(xml, config, city, generation);
+  }
   const parser = new SaxesParser({xmlns: true});
   const path: string[] = [];
   const project: Fields = {};
@@ -70,6 +133,16 @@ export function parseDomoplanerFeed(xml: string, config: DomoplanerConfig, city:
   });
   parser.write(xml).close();
   const feedCity = project.address?.split(',')[0].replace(/^г\s*\.\s*/i, '') ?? '';
+  if (config.domoplaner.complexId === '1350' && buildings.length === 1) {
+    const [riviera] = buildings;
+    const matchPlan = (url: string) => imageUrl.test(url) &&
+      url.startsWith('https://storage.yandexcloud.net/domoplaner/devmedia/248/p1350/h6641/flats/');
+    if (!riviera.flats.filter(lot => lot.fields.housing_type === '0').every(lot => matchPlan(lot.plans[0] ?? ''))) {
+      throw new Error('Domoplaner: не удалось подтвердить планировки Ривьеры');
+    }
+    if (project.id === 'null') project.id = '1350';
+    if (riviera.fields.id === 'null') riviera.fields.id = '6641';
+  }
   if (complexes !== 1 || project.id !== config.domoplaner.complexId ||
       normalizedName(project.name ?? '') !== normalizedName(config.projectName) ||
       normalizedName(feedCity) !== normalizedName(city)) throw new Error('Domoplaner: неверный ЖК или город');
